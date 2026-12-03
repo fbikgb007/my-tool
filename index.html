@@ -32,6 +32,8 @@
   select{flex:1;min-width:130px}
   input{flex:1;min-width:120px}
   button{cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
   label{display:block;font-size:13px;color:var(--sub);margin-bottom:4px}
   .field{flex:1;min-width:140px}
   .field input{width:100%}
@@ -79,7 +81,8 @@
   <!-- 1. 選取股票代號及時間 -->
   <div class="card">
     <div class="row">
-      <select id="stock"></select>
+      <input type="text" id="stock" list="stockList" placeholder="代號：2330、00631L、AAPL" autocomplete="off" autocapitalize="characters">
+      <datalist id="stockList"></datalist>
       <select id="range">
         <option value="1">近 1 個月</option>
         <option value="3" selected>近 3 個月</option>
@@ -88,14 +91,14 @@
         <option value="24">近 2 年</option>
         <option value="0">全部資料</option>
       </select>
+      <button type="button" class="primary" id="btnGo">查詢</button>
     </div>
     <div id="status">載入資料中…</div>
     <div id="staleWarn" class="notice warn hidden" style="margin-top:10px"></div>
     <div class="row" style="margin-top:8px">
-      <button type="button" id="btnReload">重新載入資料</button>
+      <button type="button" id="btnReload">重新載入</button>
       <span id="fresh" class="muted"></span>
     </div>
-    <div class="muted" style="margin-top:8px">要新增股票：修改 repo 裡 fetch.yml 的 SYMBOLS，再到 Actions 手動執行一次。</div>
   </div>
 
   <!-- 2. 最高價區（含目前股價與走勢圖） -->
@@ -125,7 +128,7 @@
         <div class="stat"><div class="k">低</div><div class="v" id="sLow">—</div></div>
         <div class="stat"><div class="k" id="sVolK">量</div><div class="v" id="sVol">—</div></div>
       </div>
-      <div class="muted" style="margin-top:6px">走勢圖可用手指或滑鼠在圖上滑動查看各時間價格。資料由排程定時抓取，不是即時報價。</div>
+      <div class="muted" style="margin-top:6px">走勢圖可用手指或滑鼠在圖上滑動查看各時間價格。報價來自 Yahoo Finance，可能有延遲，下單前請以券商報價為準。</div>
     </div>
 
     <div class="muted" id="info" style="margin-top:10px"></div>
@@ -193,7 +196,11 @@
 (function(){
   "use strict";
 
-  var DATA = null;
+  // 部署 Cloudflare Worker 後，把網址貼在下面的引號中（例如 "https://stock.你的帳號.workers.dev"）
+  var WORKER_URL = "https://stock.fbikgb007.workers.dev/";
+
+  var DATA = null;      // data.json（備援）
+  var CUR = null;       // 目前顯示的資料：{key, s, kind: "live" | "backup", at, err}
   var CTX = null;
   var INTRA = null;
   var STORE_KEY = "my-tool-v1";
@@ -319,27 +326,30 @@
     return Math.round(h / 24) + " 天前";
   }
   function renderFresh(){
-    if (!DATA) return;
-    var t = Date.parse(DATA.updated);
     var warn = $("staleWarn");
-    if (isNaN(t)){
-      $("fresh").textContent = "資料更新時間未知";
+    if (!CUR){ $("fresh").textContent = ""; warn.className = "notice warn hidden"; return; }
+    var age = Date.now() - CUR.at;
+    if (CUR.kind === "live"){
+      $("fresh").textContent = "即時資料（" + ageText(age) + "取得，每分鐘自動更新）";
       warn.className = "notice warn hidden";
+      warn.textContent = "";
       return;
     }
-    var age = Date.now() - t;
     var upd = "";
-    try { upd = new Date(t).toLocaleString("zh-TW", {timeZone: "Asia/Taipei", hour12: false}); }
-    catch (e){ upd = DATA.updated; }
-    $("fresh").textContent = "資料更新於 " + upd + "（" + ageText(age) + "）";
+    try { upd = new Date(CUR.at).toLocaleString("zh-TW", {timeZone: "Asia/Taipei", hour12: false}); }
+    catch (e){ upd = ""; }
+    $("fresh").textContent = "備援資料，更新於 " + upd + "（" + ageText(age) + "）";
 
-    // 以裝置時間判斷：平日 09:05～13:40 盤中，資料超過 40 分鐘沒更新就警告
     var now = new Date();
     var day = now.getDay(), mins = now.getHours() * 60 + now.getMinutes();
     var inMarket = day >= 1 && day <= 5 && mins >= 9 * 60 + 5 && mins <= 13 * 60 + 40;
-    if (inMarket && age > 40 * 60000){
+    var stale = inMarket && age > 40 * 60000;
+    if (CUR.err || stale){
+      var msg = "";
+      if (CUR.err) msg += "即時資料取得失敗（" + CUR.err + "），目前顯示的是備援資料。";
+      if (stale) msg += "目前是台股盤中，但備援資料已 " + ageText(age).replace("前", "") + "沒有更新，不是今天的行情。";
       warn.className = "notice warn";
-      warn.textContent = "目前是台股盤中，但資料已 " + ageText(age).replace("前", "") + "沒有更新，畫面看到的不是今天的行情。請到 GitHub 的 Actions 檢查排程是否有執行或失敗。";
+      warn.textContent = msg;
     } else {
       warn.className = "notice warn hidden";
       warn.textContent = "";
@@ -400,7 +410,7 @@
       INTRA = null;
       $("ichart").classList.add("hidden");
       $("ichartMsg").classList.remove("hidden");
-      $("ichartMsg").textContent = "目前沒有日內走勢資料。請確認已更新 fetch.yml，並到 Actions 手動執行一次排程。";
+      $("ichartMsg").textContent = "目前沒有日內走勢資料。";
     }
   }
 
@@ -562,17 +572,18 @@
   }
 
   // ===== 主畫面 =====
+  function hideAll(){
+    ["cardMain", "cardNext", "cardLevels", "cardAdd"].forEach(function(id){ $(id).classList.add("hidden"); });
+  }
+
   function render(){
-    var key = $("stock").value;
+    if (!CUR) return;
+    var key = CUR.key, s = CUR.s;
     var months = parseInt($("range").value, 10);
-    var s = DATA.stocks[key];
-    store.stock = key; store.range = $("range").value; saveStore();
+    store.range = $("range").value; saveStore();
 
     if (!s || !s.rows || !s.rows.length){
-      $("cardMain").classList.add("hidden");
-      $("cardNext").classList.add("hidden");
-      $("cardLevels").classList.add("hidden");
-      $("cardAdd").classList.add("hidden");
+      hideAll();
       setStatus("err", "這檔股票目前沒有資料");
       return;
     }
@@ -626,8 +637,9 @@
     renderFresh();
 
     var rec = store.adds[key] || {};
-    $("addPrice").value = rec.p || "";
-    $("addDate").value = rec.d || "";
+    var pv = rec.p || "", dv = rec.d || "";
+    if ($("addPrice").value !== pv) $("addPrice").value = pv;
+    if ($("addDate").value !== dv) $("addDate").value = dv;
     renderAdd();
   }
 
@@ -716,7 +728,7 @@
       });
       h += "</ul>";
       if (trig.length){
-        h += "<div class='muted' style='margin-top:6px'>若你已依觸發實際加碼，請把加碼價與日期改成最新一次；下次加碼觸發價已假設這些觸發都已加碼。</div>";
+        h += "<div class='muted' style='margin-top:6px'>若你已依觸發實際加碼，請把加碼價與日期改成最新一次；下次加碼觸發價已假設這些觸發都已加碼。盤中時最新一筆是即時價，收盤前可能還會變動。</div>";
       }
       evBox.innerHTML = h;
     }
@@ -724,42 +736,85 @@
     renderNext({mode: pending ? "pending" : "ok", locked: sim.locked, p0: p0, d0: d0, z0: z0, triggerCount: trig.length});
   }
 
-  // ===== 載入資料 =====
+  // ===== 資料來源 =====
+  // 備援：data.json（GitHub 排程產生）。載入失敗不算錯誤。
   function loadData(){
-    if (location.protocol === "file:"){
-      setStatus("err", "請透過 GitHub Pages 網址開啟，直接開本機檔案無法讀取 data.json。");
-      return;
-    }
-    $("btnReload").disabled = true;
     return fetch("data.json?t=" + Date.now(), {cache: "no-store"}).then(function(r){
-      if (!r.ok) throw new Error("找不到 data.json（HTTP " + r.status + "），請先到 Actions 手動執行一次排程");
+      if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function(j){
-      if (!j || !j.stocks || !Object.keys(j.stocks).length) throw new Error("data.json 裡沒有股票資料");
-      DATA = j;
-      var sel = $("stock");
-      var keep = sel.value || store.stock;
-      sel.innerHTML = "";
-      Object.keys(j.stocks).forEach(function(k){
-        var o = document.createElement("option");
-        o.value = k;
-        o.textContent = k + "　" + (j.stocks[k].name || "");
-        sel.appendChild(o);
+      if (j && j.stocks && Object.keys(j.stocks).length){
+        DATA = j;
+        var dl = $("stockList");
+        dl.innerHTML = "";
+        Object.keys(j.stocks).forEach(function(k){
+          var o = document.createElement("option");
+          o.value = k;
+          o.textContent = j.stocks[k].name || "";
+          dl.appendChild(o);
+        });
+      }
+    }).catch(function(){ DATA = null; });
+  }
+
+  // 即時：向 Cloudflare Worker 要資料
+  function fetchLive(key){
+    var url = WORKER_URL.replace(/\/+$/, "") + "/?symbol=" + encodeURIComponent(key) + "&t=" + Date.now();
+    var ctrl = new AbortController();
+    var timer = setTimeout(function(){ ctrl.abort(); }, 15000);
+    return fetch(url, {cache: "no-store", signal: ctrl.signal}).then(function(r){
+      clearTimeout(timer);
+      return r.json().catch(function(){ throw new Error("回傳格式錯誤（HTTP " + r.status + "）"); }).then(function(j){
+        if (!r.ok || j.error) throw new Error(j.error || ("HTTP " + r.status));
+        return j;
       });
-      if (keep && j.stocks[keep]) sel.value = keep;
-      $("range").value = store.range;
-      if ($("range").value !== store.range) $("range").value = "3";
-      render();
     }).catch(function(e){
-      setStatus("err", "載入失敗：" + e.message);
-    }).then(function(){
-      $("btnReload").disabled = false;
+      clearTimeout(timer);
+      if (e && e.name === "AbortError") throw new Error("連線逾時");
+      throw e;
     });
   }
 
-  // ===== 初始化與事件 =====
-  $("stock").addEventListener("change", function(){ if (DATA) render(); });
-  $("range").addEventListener("change", function(){ if (DATA) render(); });
+  function loadSymbol(key, silent){
+    key = (key || "").trim().toUpperCase();
+    if (!key){ setStatus("err", "請輸入股票代號"); return Promise.resolve(); }
+    if (!silent) setStatus("", "載入 " + key + " 中…");
+
+    var p;
+    var backup = DATA && DATA.stocks && DATA.stocks[key];
+    if (WORKER_URL){
+      p = fetchLive(key).then(function(s){
+        return {s: s, kind: "live", at: Date.parse(s.fetched) || Date.now(), err: ""};
+      }).catch(function(e){
+        if (backup) return {s: backup, kind: "backup", at: Date.parse(DATA.updated) || 0, err: e.message};
+        throw e;
+      });
+    } else if (backup){
+      p = Promise.resolve({s: backup, kind: "backup", at: Date.parse(DATA.updated) || 0, err: ""});
+    } else {
+      p = Promise.reject(new Error("備援資料裡沒有 " + key + "，且尚未設定即時資料來源（WORKER_URL）"));
+    }
+
+    return p.then(function(c){
+      CUR = {key: key, s: c.s, kind: c.kind, at: c.at, err: c.err};
+      store.stock = key; saveStore();
+      $("stock").value = key;
+      render();
+    }).catch(function(e){
+      if (silent) return;
+      CUR = null; CTX = null;
+      hideAll();
+      renderFresh();
+      setStatus("err", "載入失敗：" + e.message);
+    });
+  }
+
+  // ===== 事件 =====
+  function go(){ loadSymbol($("stock").value, false); }
+  $("btnGo").addEventListener("click", go);
+  $("stock").addEventListener("keydown", function(e){ if (e.key === "Enter"){ e.preventDefault(); this.blur(); go(); } });
+  $("stock").addEventListener("change", go);
+  $("range").addEventListener("change", function(){ if (CUR) render(); });
   $("addPrice").addEventListener("input", renderAdd);
   $("addDate").addEventListener("input", renderAdd);
   $("addDate").addEventListener("change", renderAdd);
@@ -772,8 +827,9 @@
     renderAdd();
   });
   $("btnReload").addEventListener("click", function(){
+    var k = (CUR && CUR.key) || $("stock").value;
     setStatus("", "重新載入中…");
-    loadData();
+    loadData().then(function(){ return loadSymbol(k, false); });
   });
 
   var ic = $("ichart");
@@ -793,12 +849,29 @@
     if (mq.addEventListener) mq.addEventListener("change", onTheme);
     else if (mq.addListener) mq.addListener(onTheme);
   }
-  // 頁面放著不動時，每分鐘更新一次「幾分鐘前」的顯示
-  setInterval(renderFresh, 60000);
 
+  // 每分鐘自動更新即時資料（頁面在前景、且你沒有正在輸入時）
+  function autoRefresh(){
+    if (!WORKER_URL || !CUR || document.hidden) return;
+    var a = document.activeElement;
+    if (a && (a.tagName === "INPUT" || a.tagName === "SELECT")) return;
+    loadSymbol(CUR.key, true);
+  }
+  setInterval(autoRefresh, 60000);
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) autoRefresh(); });
+  setInterval(renderFresh, 30000);
+
+  // ===== 啟動 =====
   loadStore();
   renderRules();
-  loadData();
+  $("range").value = store.range;
+  if ($("range").value !== store.range) $("range").value = "3";
+  loadData().then(function(){
+    var first = store.stock || (DATA && Object.keys(DATA.stocks)[0]) || "";
+    $("stock").value = first;
+    if (first) loadSymbol(first, false);
+    else setStatus("", "請輸入股票代號後按「查詢」");
+  });
 })();
 </script>
 </body>
